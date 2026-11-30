@@ -25,7 +25,15 @@ and left out automatically, or set it with --roi):
 
   error rate = false splits % + merged % + fragments %   (lower is better)
 
-The segmentations are ranked by error rate. Output (default: next to the image):
+  pore check        open-cell foam seen from above: every cell should hold
+                    exactly one dark pore. Share of cells with one pore
+                    (correct), none (a piece split off a cell) and two or more
+                    (cells merged). Less sensitive than the boundary score to
+                    faint walls in dark images; the pore finder misses some
+                    faint pores, so compare it between segmentations rather
+                    than reading it as an absolute rate.
+
+The segmentations are ranked by the pore check (most cells with one pore). Output (default: next to the image):
   segmentation_scores.csv      one row per segmentation
   <segmentation>_score.png     where the errors are: the foam with every
                                boundary coloured (green = real wall, orange =
@@ -48,6 +56,7 @@ import cv2
 import numpy as np
 import pandas as pd
 from scipy import ndimage
+from skimage.feature import peak_local_max
 from skimage.measure import label
 from skimage.segmentation import expand_labels
 
@@ -184,6 +193,13 @@ def score(gray: np.ndarray, labels: np.ndarray, region: np.ndarray, p2mm: float 
         return int(((ends[1] - starts[1]) >= STRAIGHT_RUN_PX).sum())
     straight = straight_runs(line_in_foam) + straight_runs(line_in_foam.T)
 
+    # pore check: each cell should hold exactly one dark pore (open-cell foam seen from above)
+    d_med = 2 * np.sqrt(med / np.pi)
+    smooth = cv2.GaussianBlur(g, (0, 0), d_med / 5) - cv2.GaussianBlur(g, (0, 0), 3 * d_med)
+    pores = peak_local_max(-smooth, min_distance=max(1, int(0.3 * d_med)), threshold_abs=0.0,
+                           labels=region.astype(np.uint8))
+    n_pores = np.bincount(labels[pores[:, 0], pores[:, 1]], minlength=areas.size)[cells]
+
     diam = 2 * np.sqrt(areas[cells] / np.pi)
     res = {
         "cells": len(cells),
@@ -198,6 +214,9 @@ def score(gray: np.ndarray, labels: np.ndarray, region: np.ndarray, p2mm: float 
         "fragments_pct": 100 * len(fragments) / len(cells),
         "straight_runs_per_100_cells": 100 * straight / len(cells),
         "mean_neighbours": float(n_neigh.mean()),
+        "one_pore_pct": 100 * float((n_pores == 1).mean()),
+        "no_pore_pct": 100 * float((n_pores == 0).mean()),
+        "multi_pore_pct": 100 * float((n_pores >= 2).mean()),
     }
     res["error_rate_pct"] = res["false_split_pct"] + res["merged_pct"] + res["fragments_pct"]
     # per-pixel class for drawing
@@ -260,7 +279,9 @@ def picture(image_rgb, labels, region, draw, res, name, dst: Path) -> None:
             f"{res['lines_on_walls_pct']:.0f}%   boundaries on real walls {res['real_wall_pct']:.0f}%   "
             f"straight runs {res['straight_runs_per_100_cells']:.0f}/100 cells   neighbours {res['mean_neighbours']:.2f}")
     cv2.putText(head, txt1, (10, 75), f, 0.7, (30, 30, 30), 2, cv2.LINE_AA)
-    cv2.putText(head, txt2, (10, 105), f, 0.6, (80, 80, 80), 1, cv2.LINE_AA)
+    txt2 = (f"pore check: one pore {res['one_pore_pct']:.0f}%, none {res['no_pore_pct']:.0f}%, two+ "
+            f"{res['multi_pore_pct']:.0f}%   |   " + txt2)
+    cv2.putText(head, txt2, (10, 105), f, 0.55, (80, 80, 80), 1, cv2.LINE_AA)
     x = 10
     for lab, key in [("real wall", "wall"), ("weak", "weak"), ("false split", "split"), ("merged cell", "merged")]:
         cv2.rectangle(head, (x, 122), (x + 22, 140), COLOURS[key], -1)
@@ -329,17 +350,18 @@ def main() -> None:
         res = {"segmentation": seg_path.name, "preset": preset} | res
         rows.append(res)
         picture(rgb, labels, region, draw, res, seg_path.name, out / f"{seg_path.stem}_score.png")
-        print(f"{seg_path.name}: error rate {res['error_rate_pct']:.1f}% (false splits {res['false_split_pct']:.1f}%, "
+        print(f"{seg_path.name}: one pore {res['one_pore_pct']:.1f}% (none {res['no_pore_pct']:.1f}%, 2+ "
+              f"{res['multi_pore_pct']:.1f}%); error rate {res['error_rate_pct']:.1f}% (false splits {res['false_split_pct']:.1f}%, "
               f"merged {res['merged_pct']:.1f}%, fragments {res['fragments_pct']:.1f}%), "
               f"{res['cells']} cells, lines on walls {res['lines_on_walls_pct']:.0f}%")
 
     if rows:
-        df = pd.DataFrame(rows).sort_values("error_rate_pct")
+        df = pd.DataFrame(rows).sort_values("one_pore_pct", ascending=False)
         df.round(3).to_csv(out / "segmentation_scores.csv", index=False)
         if len(df) > 1:
             print("\nranking (best first):")
-            print(df[["segmentation", "error_rate_pct", "false_split_pct", "merged_pct", "fragments_pct",
-                      "lines_on_walls_pct", "cells"]].round(1).to_string(index=False))
+            print(df[["segmentation", "one_pore_pct", "no_pore_pct", "multi_pore_pct", "error_rate_pct",
+                      "false_split_pct", "merged_pct", "cells"]].round(1).to_string(index=False))
         print(f"\nresults in {out}")
 
 
