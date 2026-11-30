@@ -201,7 +201,7 @@ def foam_cells(image, seg, args, row: dict | None = None, keep_edge: bool = Fals
         if is_cell.sum() < max(50, 0.1 * n_regions):
             # not a blue foam (e.g. black PU): find the foam by its dense, textured cells instead
             from segmentation_score import foam_region
-            region = foam_region(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), labels)
+            region = foam_region(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), labels, to_edge=True)
             areas = np.bincount(labels.ravel(), minlength=labels.max() + 1)
             inside = np.bincount(labels[region], minlength=labels.max() + 1)
             ok = areas >= DEFAULT_MIN_AREA_PX
