@@ -110,12 +110,15 @@ def cell_labels(seg: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------- foam region
-def foam_region(gray: np.ndarray, labels: np.ndarray) -> np.ndarray:
+def foam_region(gray: np.ndarray, labels: np.ndarray, to_edge: bool = False) -> np.ndarray:
     """Where the foam is: many normal-sized cells close together AND strong image texture.
 
     The jig and background are either not segmented into small cells, or have
-    much smoother texture. The largest such piece is kept, holes filled, and
-    a band along its edge dropped (edge cells are cut off)."""
+    much smoother texture. The largest such piece is kept and holes filled.
+    By default a band along its edge is then dropped (edge cells are often cut
+    off or mixed with the jig, so scoring only judges the interior). With
+    to_edge the region is instead grown cell by cell out to the foam's real
+    edge (for tracking, where every cell counts)."""
     areas = np.bincount(labels.ravel())
     ok = areas >= MIN_CELL_PX
     ok[0] = False
@@ -137,8 +140,41 @@ def foam_region(gray: np.ndarray, labels: np.ndarray) -> np.ndarray:
         raise SystemExit("could not find the foam automatically; give it with --roi X0 Y0 X1 Y1")
     main = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     region = ndimage.binary_fill_holes(comp == main).astype(np.uint8)
+    if to_edge:
+        return grow_to_edge(g, labels, region.astype(bool), normal, med)
     margin = int(2 * np.sqrt(med))
     return cv2.erode(region, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * margin + 1,) * 2)).astype(bool)
+
+
+def grow_to_edge(g: np.ndarray, labels: np.ndarray, region: np.ndarray, normal: np.ndarray, med: float) -> np.ndarray:
+    """Grow the (smoothed, slightly shrunk) foam region ring by ring: a normal-sized cell next to it
+    joins if it has the foam's look - bright walls right next to dark pores, i.e. high local
+    contrast. The jig (plates, ruler, gap) is segmented into cells too but has much less of it."""
+    d = 2 * np.sqrt(med / np.pi)
+    k = int(max(5, d / 2)) | 1
+    contrast = cv2.dilate(g, np.ones((k, k), np.uint8)) - cv2.erode(g, np.ones((k, k), np.uint8))
+    areas = np.bincount(labels.ravel())
+    cell_c = np.bincount(labels.ravel(), weights=contrast.ravel(), minlength=areas.size) / np.maximum(areas, 1)
+    inside = np.bincount(labels[region], minlength=areas.size) > 0.5 * areas
+    accepted = normal & inside
+    ref = np.median(cell_c[accepted]) if accepted.any() else np.median(contrast)
+    texture_ok = cell_c > 0.85 * ref
+    accepted &= texture_ok  # the smoothed starting region can reach a little into the jig too
+    step = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(d) | 1, int(d) | 1))
+    for _ in range(8):
+        near = cv2.dilate(accepted[labels].astype(np.uint8), step).astype(bool)
+        touching = np.bincount(labels[near], minlength=areas.size) > 0.3 * areas
+        new = normal & texture_ok & touching & ~accepted
+        new[0] = False
+        if not new.any():
+            break
+        accepted |= new
+    foot = cv2.morphologyEx(accepted[labels].astype(np.uint8), cv2.MORPH_CLOSE,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    n, comp, stats, _ = cv2.connectedComponentsWithStats(foot, connectivity=8)
+    if n > 1:
+        foot = (comp == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))).astype(np.uint8)
+    return ndimage.binary_fill_holes(foot)
 
 
 # ---------------------------------------------------------------- scoring
