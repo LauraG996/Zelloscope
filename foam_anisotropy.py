@@ -198,7 +198,10 @@ def foam_cells(image, seg, args, row: dict | None = None, keep_edge: bool = Fals
                                         DEFAULT_MIN_AREA_PX, None)
         info = {"source": "colour (blue regions)"}
         n_regions = int((np.bincount(labels.ravel())[1:] >= DEFAULT_MIN_AREA_PX).sum())
-        if is_cell.sum() < max(50, 0.1 * n_regions):
+        # Judge colour mode by what is left after keeping the main piece of foam: a colour cast can
+        # make scattered specks look blue, but that never adds up to a real foam body.
+        body = main_foam_body(labels, is_cell)[0] if is_cell.any() else is_cell
+        if body.sum() < max(50, 0.1 * n_regions):
             # not a blue foam (e.g. black PU): find the foam by its dense, textured cells instead
             from segmentation_score import foam_region
             region = foam_region(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), labels, to_edge=True)
