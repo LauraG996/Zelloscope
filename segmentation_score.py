@@ -141,9 +141,107 @@ def foam_region(gray: np.ndarray, labels: np.ndarray, to_edge: bool = False) -> 
     main = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     region = ndimage.binary_fill_holes(comp == main).astype(np.uint8)
     if to_edge:
+        # the jig's plastic walls bound the foam; fall back to texture growth without a jig
+        walls = jig_opening(gray, labels, region.astype(bool))
+        if walls is not None:
+            return walls
         return grow_to_edge(g, labels, region.astype(bool), normal, med)
     margin = int(2 * np.sqrt(med))
     return cv2.erode(region, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * margin + 1,) * 2)).astype(bool)
+
+
+def plastic_mask(gray: np.ndarray, scale: float = 0.5) -> np.ndarray:
+    """The 3D-printed jig: surfaces covered in straight, parallel print lines (high structure-tensor
+    coherence). Foam has no preferred direction, so it is low. Returned at full resolution."""
+    g = cv2.resize(gray.astype(np.float32), None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    g = cv2.GaussianBlur(g, (0, 0), 1.5)
+    gx, gy = cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1)
+    jxx, jyy, jxy = (cv2.GaussianBlur(v, (0, 0), 8) for v in (gx * gx, gy * gy, gx * gy))
+    coh = np.sqrt((jxx - jyy) ** 2 + 4 * jxy ** 2) / (jxx + jyy + 1e-3)
+    plastic = (coh > 0.45).astype(np.uint8)
+    plastic = cv2.morphologyEx(plastic, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))   # drop specks in the foam
+    plastic = cv2.morphologyEx(plastic, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))  # make walls solid
+    return cv2.resize(plastic, gray.shape[::-1], interpolation=cv2.INTER_NEAREST).astype(bool)
+
+
+def _robust_line(t: np.ndarray, v: np.ndarray, tol: float, rng: np.random.Generator) -> tuple[float, float] | None:
+    """v = m*t + c through the largest group of points within tol (RANSAC), refined by least squares."""
+    if len(t) < 10:
+        return None
+    best = None
+    for _ in range(300):
+        i, j = rng.choice(len(t), 2, replace=False)
+        if t[i] == t[j]:
+            continue
+        m = (v[j] - v[i]) / (t[j] - t[i])
+        if abs(m) > 0.2:  # walls are close to horizontal/vertical in the picture
+            continue
+        inl = np.abs(v - (m * t + v[i] - m * t[i])) < tol
+        if best is None or inl.sum() > best.sum():
+            best = inl
+    if best is None or best.sum() < 0.4 * len(t):
+        return None
+    m, c = np.polyfit(t[best], v[best], 1)
+    return float(m), float(c)
+
+
+def jig_opening(gray: np.ndarray, labels: np.ndarray, hint: np.ndarray) -> np.ndarray | None:
+    """The foam as the area enclosed by the jig's plastic walls.
+
+    The plastic is found by its print lines (plastic_mask). From the middle of the foam (`hint`, a
+    rough foam region) we walk out along every row and column to where the plastic starts; the
+    inner edge of each wall is the straight line through most of those stopping points (gaps
+    between ruler ticks or a slot beside a plate only catch a minority of them and are ignored).
+    The foam is the region inside the four lines that is not plastic and not empty background,
+    kept as whole segmented cells. None if the four walls can't be found."""
+    plastic = plastic_mask(gray)
+    ys, xs = np.nonzero(hint)
+    if len(ys) == 0:
+        return None
+    cy, cx = int(np.median(ys)), int(np.median(xs))
+    if plastic[cy, cx]:
+        return None
+    h, w = plastic.shape
+    y0, y1, x0, x1 = np.percentile(ys, 2), np.percentile(ys, 98), np.percentile(xs, 2), np.percentile(xs, 98)
+    rng = np.random.default_rng(0)
+    tol = max(10.0, 0.005 * max(h, w))
+    step = 8
+    pts = {k: ([], []) for k in ("top", "bottom", "left", "right")}
+    for x in range(int(x0 + 0.05 * (x1 - x0)), int(x1 - 0.05 * (x1 - x0)), step):
+        col = plastic[:, x]
+        up = np.flatnonzero(col[:cy][::-1]); down = np.flatnonzero(col[cy:])
+        if len(up): pts["top"][0].append(x); pts["top"][1].append(cy - up[0])
+        if len(down): pts["bottom"][0].append(x); pts["bottom"][1].append(cy + down[0])
+    for y in range(int(y0 + 0.05 * (y1 - y0)), int(y1 - 0.05 * (y1 - y0)), step):
+        row = plastic[y]
+        lf = np.flatnonzero(row[:cx][::-1]); rt = np.flatnonzero(row[cx:])
+        if len(lf): pts["left"][0].append(y); pts["left"][1].append(cx - lf[0])
+        if len(rt): pts["right"][0].append(y); pts["right"][1].append(cx + rt[0])
+    lines = {}
+    for side, (t, v) in pts.items():
+        fit = _robust_line(np.array(t, float), np.array(v, float), tol, rng)
+        if fit is None:
+            return None
+        lines[side] = fit
+    yy, xx = np.mgrid[0:h, 0:w]
+    (mt, ct), (mb, cb), (ml, cl), (mr, cr) = lines["top"], lines["bottom"], lines["left"], lines["right"]
+    inside = (yy >= mt * xx + ct) & (yy <= mb * xx + cb) & (xx >= ml * yy + cl) & (xx <= mr * yy + cr)
+    if not (0.6 * hint.sum() < inside.sum() < 2.5 * hint.sum()):
+        return None
+    # inside the walls, drop empty background (cut-outs, gaps): very dark AND without foam texture
+    g = gray.astype(np.float32)
+    k = 15
+    contrast = cv2.dilate(g, np.ones((k, k), np.uint8)) - cv2.erode(g, np.ones((k, k), np.uint8))
+    areas = np.bincount(labels.ravel())
+    n = areas.size
+    in_cells = np.bincount(labels[inside], minlength=n)
+    c_cell = np.bincount(labels.ravel(), weights=contrast.ravel(), minlength=n) / np.maximum(areas, 1)
+    ref = np.median(c_cell[(in_cells > 0.5 * areas) & (areas > 0)])
+    keep = (in_cells > 0.5 * areas) & (c_cell > 0.5 * ref)
+    keep[0] = False
+    foam = keep[labels]
+    foam = cv2.morphologyEx(foam.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)).astype(bool) & inside
+    return ndimage.binary_fill_holes(foam)
 
 
 def grow_to_edge(g: np.ndarray, labels: np.ndarray, region: np.ndarray, normal: np.ndarray, med: float) -> np.ndarray:
