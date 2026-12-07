@@ -58,7 +58,7 @@ import pandas as pd  # noqa: E402
 
 import foam_anisotropy as fa  # noqa: E402
 from cell_analysis import load_images, pair_files  # noqa: E402
-from segmentation_score import zelloscope_metadata  # noqa: E402
+from segmentation_score import JIG_MM_PER_PX, zelloscope_metadata  # noqa: E402
 
 FLOW_SCALE = 0.25  # optical flow is computed on images shrunk by this factor
 GOOD_IOU, LOST_IOU = 0.5, 0.25
@@ -90,7 +90,7 @@ def load_steps(pairs, args, csv_rows) -> list[dict]:
             "gray": gray,
             "small": cv2.resize(gray, None, fx=FLOW_SCALE, fy=FLOW_SCALE, interpolation=cv2.INTER_AREA),
             "labels": labels, "areas": np.bincount(labels.ravel()), "footprint": footprint,
-            "mm_per_px": info.get("mm_per_px") or zelloscope_metadata(img_path).get("p2mm"),
+            "mm_per_px": info.get("mm_per_px") or getattr(args, "mm_per_px", None) or JIG_MM_PER_PX,
         })
         print(f"  loaded {img_path.name}: {len(np.unique(labels)) - 1} foam cells (from {info['source']})")
     return steps
@@ -753,6 +753,8 @@ def main() -> None:
     ap.add_argument("--video", action="store_true", help="also write a close-up video per cell")
     ap.add_argument("--zoom", type=float, default=5.0,
                     help="close-up width in cell diameters (default 5; bigger = more surroundings)")
+    ap.add_argument("--mm-per-px", type=float, default=JIG_MM_PER_PX,
+                    help=f"image scale (default {JIG_MM_PER_PX}, from the jig's ruler; a cell_data.csv scale wins)")
     ap.add_argument("--csv", type=Path, default=None)
     ap.add_argument("--no-csv", action="store_true")
     ap.add_argument("--hue", type=int, nargs=2, default=fa.DEFAULT_HUE_RANGE, metavar=("MIN", "MAX"))

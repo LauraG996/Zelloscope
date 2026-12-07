@@ -49,7 +49,7 @@ from scipy.interpolate import griddata  # noqa: E402
 import foam_anisotropy as fa  # noqa: E402
 import track_cell as tc  # noqa: E402
 from cell_analysis import neighbour_info  # noqa: E402
-from segmentation_score import _robust_line, plastic_mask  # noqa: E402
+from segmentation_score import JIG_MM_PER_PX, _robust_line, plastic_mask  # noqa: E402
 
 SEG_SUFFIXES = ("_seg", "_segmentation", "_segmented")
 GOOD_IOU, LOST_IOU, SIZE_RATIO = 0.5, 0.25, 1.4
@@ -550,6 +550,8 @@ def main() -> None:
     ap.add_argument("--files", type=Path, nargs="+", metavar="FILE", help="IMAGE SEG IMAGE SEG ... in order")
     ap.add_argument("-o", "--out", type=Path, default=None, help="output folder")
     ap.add_argument("--no-video", action="store_true", help="skip the video and GIF")
+    ap.add_argument("--mm-per-px", type=float, default=JIG_MM_PER_PX,
+                    help=f"image scale (default {JIG_MM_PER_PX}, from the jig's ruler)")
     ap.add_argument("--hue", type=int, nargs=2, default=fa.DEFAULT_HUE_RANGE, metavar=("MIN", "MAX"))
     ap.add_argument("--min-saturation", type=int, default=fa.DEFAULT_MIN_SATURATION)
     args = ap.parse_args()

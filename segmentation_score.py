@@ -62,6 +62,10 @@ from skimage.segmentation import expand_labels
 
 from cell_analysis import _read_on_white
 
+# Scale of the Zelloscope jig images, calibrated from the double jig's strain rulers (1.5 mm and 1.25 mm
+# ticks: 76.0 and 63.4 px, both giving 0.01972 mm/px). Used for all results instead of the p2mm value
+# stored in each PNG, which has been wrong in some sessions (0.014). Override with --mm-per-px.
+JIG_MM_PER_PX = 0.01972
 WALL_THRESHOLD = 230          # segmentation pixels darker than this are lines
 MIN_CELL_PX = 30
 MERGED_FACTOR, FRAGMENT_FACTOR = 2.5, 0.25
@@ -432,6 +436,8 @@ def main() -> None:
     ap.add_argument("segmentations", type=Path, nargs="+",
                     help="segmentation image(s) of that image, or a folder of them")
     ap.add_argument("-o", "--out", type=Path, default=None, help="output folder (default: next to the image)")
+    ap.add_argument("--mm-per-px", type=float, default=JIG_MM_PER_PX,
+                    help=f"image scale (default {JIG_MM_PER_PX}, from the jig's ruler)")
     ap.add_argument("--roi", type=int, nargs=4, metavar=("X0", "Y0", "X1", "Y1"),
                     help="score only inside this rectangle instead of finding the foam automatically")
     args = ap.parse_args()
@@ -447,7 +453,9 @@ def main() -> None:
         raise SystemExit("no segmentation images given")
 
     meta = zelloscope_metadata(args.image)
-    p2mm = meta.get("p2mm")
+    p2mm = args.mm_per_px
+    if meta.get("p2mm") and abs(meta["p2mm"] / p2mm - 1) > 0.02:
+        print(f"note: {args.image.name} stores {meta['p2mm']} mm/px; using {p2mm} mm/px")
     if meta:
         print(f"{args.image.name}: Zelloscope {meta.get('sw_ver', '?')}, preset {meta.get('preset', '?')!r}, "
               f"{p2mm} mm/px")
