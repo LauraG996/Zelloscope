@@ -168,7 +168,8 @@ def plastic_mask(gray: np.ndarray, scale: float = 0.5) -> np.ndarray:
     return cv2.resize(plastic, gray.shape[::-1], interpolation=cv2.INTER_NEAREST).astype(bool)
 
 
-def _robust_line(t: np.ndarray, v: np.ndarray, tol: float, rng: np.random.Generator) -> tuple[float, float] | None:
+def _robust_line(t: np.ndarray, v: np.ndarray, tol: float, rng: np.random.Generator,
+                 max_slope: float = 0.2) -> tuple[float, float] | None:
     """v = m*t + c through the largest group of points within tol (RANSAC), refined by least squares."""
     if len(t) < 10:
         return None
@@ -178,7 +179,7 @@ def _robust_line(t: np.ndarray, v: np.ndarray, tol: float, rng: np.random.Genera
         if t[i] == t[j]:
             continue
         m = (v[j] - v[i]) / (t[j] - t[i])
-        if abs(m) > 0.2:  # walls are close to horizontal/vertical in the picture
+        if abs(m) > max_slope:  # walls are close to horizontal/vertical in the picture
             continue
         inl = np.abs(v - (m * t + v[i] - m * t[i])) < tol
         if best is None or inl.sum() > best.sum():
@@ -210,27 +211,48 @@ def jig_opening(gray: np.ndarray, labels: np.ndarray, hint: np.ndarray) -> np.nd
     rng = np.random.default_rng(0)
     tol = max(10.0, 0.005 * max(h, w))
     step = 8
+    # Side walls: solid plastic at least ~1 mm thick along the walk. The sides of the foam can be free,
+    # with a gap to the frame where glass scratches and reflections look like thin patches of plastic.
+    min_run = max(15, int(round(1.0 / JIG_MM_PER_PX)))
+
+    def first_wall(line: np.ndarray) -> int | None:
+        idx = np.flatnonzero(line)
+        if len(idx) == 0:
+            return None
+        breaks = np.flatnonzero(np.diff(idx) > 1)
+        starts = np.r_[idx[0], idx[breaks + 1]]
+        ends = np.r_[idx[breaks], idx[-1]]
+        ok = np.flatnonzero(ends - starts + 1 >= min_run)
+        return int(starts[ok[0]]) if len(ok) else None
+
     pts = {k: ([], []) for k in ("top", "bottom", "left", "right")}
     for x in range(int(x0 + 0.05 * (x1 - x0)), int(x1 - 0.05 * (x1 - x0)), step):
         col = plastic[:, x]
-        up = np.flatnonzero(col[:cy][::-1]); down = np.flatnonzero(col[cy:])
+        # plates: the first plastic met (the plate faces touch the foam, so no gap to skip)
+        up, down = np.flatnonzero(col[:cy][::-1]), np.flatnonzero(col[cy:])
         if len(up): pts["top"][0].append(x); pts["top"][1].append(cy - up[0])
         if len(down): pts["bottom"][0].append(x); pts["bottom"][1].append(cy + down[0])
     for y in range(int(y0 + 0.05 * (y1 - y0)), int(y1 - 0.05 * (y1 - y0)), step):
         row = plastic[y]
-        lf = np.flatnonzero(row[:cx][::-1]); rt = np.flatnonzero(row[cx:])
-        if len(lf): pts["left"][0].append(y); pts["left"][1].append(cx - lf[0])
-        if len(rt): pts["right"][0].append(y); pts["right"][1].append(cx + rt[0])
+        lf, rt = first_wall(row[:cx][::-1]), first_wall(row[cx:])
+        if lf is not None: pts["left"][0].append(y); pts["left"][1].append(cx - lf)
+        if rt is not None: pts["right"][0].append(y); pts["right"][1].append(cx + rt)
     lines = {}
     for side, (t, v) in pts.items():
-        fit = _robust_line(np.array(t, float), np.array(v, float), tol, rng)
+        # The plates (top/bottom) must be found. A side may have no wall touching the foam (the double
+        # jig leaves the sides free): then it isn't a bound, and the foam's own edge is found below.
+        # Side walls are straight and square to the plates, so only near-vertical lines count.
+        fit = _robust_line(np.array(t, float), np.array(v, float), tol, rng,
+                           max_slope=0.2 if side in ("top", "bottom") else 0.03)
         if fit is None:
-            return None
+            if side in ("top", "bottom"):
+                return None
+            fit = (0.0, -1e9) if side == "left" else (0.0, 1e9)
         lines[side] = fit
     yy, xx = np.mgrid[0:h, 0:w]
     (mt, ct), (mb, cb), (ml, cl), (mr, cr) = lines["top"], lines["bottom"], lines["left"], lines["right"]
     inside = (yy >= mt * xx + ct) & (yy <= mb * xx + cb) & (xx >= ml * yy + cl) & (xx <= mr * yy + cr)
-    if not (0.6 * hint.sum() < inside.sum() < 2.5 * hint.sum()):
+    if not (0.6 * hint.sum() < inside.sum() < 4 * hint.sum()):
         return None
     # inside the walls, drop empty background (cut-outs, gaps): very dark AND without foam texture
     g = gray.astype(np.float32)
@@ -245,6 +267,10 @@ def jig_opening(gray: np.ndarray, labels: np.ndarray, hint: np.ndarray) -> np.nd
     keep[0] = False
     foam = keep[labels]
     foam = cv2.morphologyEx(foam.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)).astype(bool) & inside
+    foam &= ~plastic
+    n_c, comp, stats, _ = cv2.connectedComponentsWithStats(foam.astype(np.uint8), connectivity=8)
+    if n_c > 1:  # the foam is one piece; drop specks on the frame or in the gaps
+        foam = comp == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     return ndimage.binary_fill_holes(foam)
 
 
