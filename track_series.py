@@ -433,6 +433,15 @@ def write_video(steps, tracked, ids, clean_all, geo, inv, f_mm: float, unit: str
         alpha = np.where(clean[L], 0.85, 0.55)[..., None]
         out = img.astype(float)
         out[m] = out[m] * (1 - alpha[m]) + col[L[m]] * alpha[m]
+        # foam cells in this image that weren't followed from image 1 (e.g. foam pushed out sideways
+        # past where it started): drawn light grey, so the whole foam shows and they read as "not tracked"
+        seg_k = np.where(steps[k]["footprint"], steps[k]["labels"], 0)
+        S_ = cv2.warpAffine(seg_k.astype(np.float32), M, (PW, PW), flags=cv2.INTER_NEAREST).astype(np.int64)
+        covered = cv2.dilate(m.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+        new = (S_ > 0) & ~covered
+        out[new] = out[new] * 0.4 + np.array([170, 170, 170]) * 0.6
+        walls_s = (S_ != np.roll(S_, 1, 0)) | (S_ != np.roll(S_, 1, 1))
+        out[walls_s & new] *= 0.6
         walls = (L != np.roll(L, 1, 0)) | (L != np.roll(L, 1, 1))
         out[walls & m] *= 0.45
         return out.astype(np.uint8)
@@ -456,7 +465,7 @@ def write_video(steps, tracked, ids, clean_all, geo, inv, f_mm: float, unit: str
         cv2.putText(fr, "every cell coloured by how far it has moved since image 1", (980, 95), font, 0.6,
                     (60, 60, 60), 1, cv2.LINE_AA)
         fr[1015:1075, 980:980 + PW] = bar
-        cv2.putText(fr, "strong colour = matched cleanly in every image; faded = position followed, outline carried",
+        cv2.putText(fr, "strong colour = matched in every image; faded = position followed; grey = foam not followed from image 1",
                     (40, 1045), font, 0.5, (90, 90, 90), 1, cv2.LINE_AA)
         frames.append(fr)
 
