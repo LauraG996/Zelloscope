@@ -7,6 +7,7 @@ cross-fades between images. Each video is also saved as a smooth GIF.
 
   movement.mp4     every point coloured by how far the foam there has moved since image 1 (mm), with
                    arrows for the direction; beside it, how far each slice has moved vs its depth
+  (both play forward and back again, so they loop; --no-loop plays them once)
   anisotropy.mp4   every point coloured by the local cell width / height (red = flattened, white =
                    round, blue = taller than wide); beside it, width / height of each quarter of the
                    foam vs compression, with the current image marked
@@ -182,7 +183,11 @@ def anisotropy_frames(cells, steps, title):
     return frames
 
 
-def write(frames, dst: Path, hold=1.6, fade=0.6, fps=25) -> None:
+def write(frames, dst: Path, hold=1.6, fade=0.6, fps=25, loop=True) -> None:
+    """MP4 (+ GIF). With loop, the series plays forward and then back to the start, so the video
+    loops seamlessly (compression, then release back to image 1)."""
+    if loop and len(frames) > 2:
+        frames = frames + frames[-2:0:-1]  # ... K-1, K, K-1, ..., 2 (then the video restarts at 1)
     import imageio_ffmpeg
     gen = imageio_ffmpeg.write_frames(str(dst), (W, H), fps=fps, codec="libx264", pix_fmt_out="yuv420p",
                                       quality=7, macro_block_size=8)
@@ -193,7 +198,12 @@ def write(frames, dst: Path, hold=1.6, fade=0.6, fps=25) -> None:
         if i + 1 < len(frames):
             n = int(fade * fps)
             seq += [cv2.addWeighted(f, 1 - j / (n + 1), frames[i + 1], j / (n + 1), 0) for j in range(1, n + 1)]
-    for f in seq + [frames[-1]] * int(hold * fps):
+    if loop:  # fade from the last frame (image 2) back into the first, which the video restarts with
+        n = int(fade * fps)
+        seq += [cv2.addWeighted(frames[-1], 1 - j / (n + 1), frames[0], j / (n + 1), 0) for j in range(1, n + 1)]
+    else:
+        seq += [frames[-1]] * int(hold * fps)
+    for f in seq:
         gen.send(np.ascontiguousarray(f))
     gen.close()
     ff = imageio_ffmpeg.get_ffmpeg_exe()
@@ -213,14 +223,15 @@ def main() -> None:
     ap.add_argument("results", type=Path, help="a track_series.py output folder (with cells.csv and steps.csv)")
     ap.add_argument("-o", "--out", type=Path, default=None, help="output folder (default: the results folder)")
     ap.add_argument("--title", default="", help="title shown in the videos")
+    ap.add_argument("--no-loop", action="store_true", help="play once forward instead of forward and back")
     args = ap.parse_args()
     out = args.out or args.results
     out.mkdir(parents=True, exist_ok=True)
     cells, steps = load(args.results)
     print("movement video...")
-    write(movement_frames(cells, steps, args.title), out / "movement.mp4")
+    write(movement_frames(cells, steps, args.title), out / "movement.mp4", loop=not args.no_loop)
     print("anisotropy video...")
-    write(anisotropy_frames(cells, steps, args.title), out / "anisotropy.mp4")
+    write(anisotropy_frames(cells, steps, args.title), out / "anisotropy.mp4", loop=not args.no_loop)
     print(f"wrote {out / 'movement.mp4'} and {out / 'anisotropy.mp4'} (+ .gif)")
 
 
