@@ -17,6 +17,7 @@ The maps average the cells within ~2.5 mm, so single badly outlined cells don't 
 Examples:
   python series_videos.py segmentation_test/series_results
   python series_videos.py results_1st --compare results_2nd --labels "1st squeeze" "2nd squeeze"
+  python series_videos.py results_1st --compare results_2nd results_5th --labels "1st" "2nd" "5th" -o three
 """
 from __future__ import annotations
 
@@ -254,12 +255,14 @@ def anisotropy_frames(cells, steps, title):
 
 
 def compare_frames(kind: str, runs: list[tuple[pd.DataFrame, pd.DataFrame, str]]):
-    """Two series side by side on the same colour scale, image by image, with a shared chart below.
-    kind: "movement" or "anisotropy"."""
+    """Two or more series side by side on the same colour scale, image by image, with a shared chart
+    below. kind: "movement" or "anisotropy"."""
     K = min(int(c.image.max()) for c, _, _ in runs)
     boxes = [(c.x_mm.min() - 2, c.x_mm.max() + 2, c.y_mm.min() - 2, c.y_mm.max() + 2) for c, _, _ in runs]
     span_x = max(b[1] - b[0] for b in boxes); span_y = max(b[3] - b[2] for b in boxes)
-    cols = ["#2a9d55", "#c4302f"]
+    n = len(runs)
+    cols = ["#2a9d55", "#c4302f"] if n == 2 else ["#2a9d55", "#e08a1e", "#c4302f", "#5b3a9e", "#1c5cab"][:n]
+    pw = 0.84 / n  # panel width (figure fraction)
     if kind == "movement":
         vmax = max(np.nanpercentile(np.hypot(c.dx, c.dy), 99.5) for c, _, _ in runs)
         cmap, norm = "viridis", plt.Normalize(0, vmax)
@@ -276,7 +279,7 @@ def compare_frames(kind: str, runs: list[tuple[pd.DataFrame, pd.DataFrame, str]]
         fig = plt.figure(figsize=(W / DPI, H / DPI), dpi=DPI)
         for j, ((c, s, lab), box) in enumerate(zip(runs, boxes)):
             sub = c[c.image == k].copy()
-            ax = fig.add_axes([0.03 + j * 0.42, 0.40, 0.40, 0.50])
+            ax = fig.add_axes([0.03 + j * pw, 0.40, pw - 0.02, 0.50])
             # same mm span in both panels, so sizes compare directly
             cx, cy = (box[0] + box[1]) / 2, (box[2] + box[3]) / 2
             vb = (cx - span_x / 2, cx + span_x / 2, cy - span_y / 2, cy + span_y / 2)
@@ -292,13 +295,15 @@ def compare_frames(kind: str, runs: list[tuple[pd.DataFrame, pd.DataFrame, str]]
                 U, V = m["dx"][::step, ::step], m["dy"][::step, ::step]
                 ok = ~np.isnan(U) & (np.hypot(U, V) > 0.15 * norm.vmax)
                 ax.quiver((vb[0] + gx * GRID_MM)[ok], (vb[2] + gy * GRID_MM)[ok], U[ok], V[ok], color="white",
-                          angles="xy", scale_units="xy", scale=norm.vmax / (0.85 * step * GRID_MM), width=0.003)
+                          angles="xy", scale_units="xy", scale=norm.vmax / (0.85 * step * GRID_MM),
+                          width=0.003 * 2 / max(n, 2))
             ax.set_facecolor("#1a1a1a")
             ax.set_aspect("equal")
             ax.set_xticks([]); ax.set_yticks([])
             extra = f"   width/height {whole[j][k - 1]:.2f}" if kind == "anisotropy" else ""
-            ax.set_title(f"{lab}:  foam {-comps[j][k - 1]:+.0f}%{extra}", loc="left", fontsize=14, color=cols[j],
-                         weight="bold")
+            sep = ":  " if n == 2 else "\n"
+            ax.set_title(f"{lab}{sep}foam {-comps[j][k - 1]:+.0f}%{extra}", loc="left", fontsize=14 if n == 2 else 13,
+                         color=cols[j], weight="bold")
         cax = fig.add_axes([0.875, 0.42, 0.012, 0.46])
         cb = fig.colorbar(im, cax=cax)
         cb.set_label("distance moved since image 1 [mm]" if kind == "movement"
@@ -372,10 +377,11 @@ def main() -> None:
     ap.add_argument("--flow", action="store_true",
                     help="movement video only, with arrows that follow the foam: each arrow sits on a piece "
                          "of foam and points the way it is moving (pointing back on the way back)")
-    ap.add_argument("--compare", type=Path, default=None, metavar="RESULTS2",
-                    help="a second results folder: make side-by-side videos of the two series instead")
-    ap.add_argument("--labels", nargs=2, default=["series 1", "series 2"], metavar=("L1", "L2"),
-                    help="names of the two series with --compare")
+    ap.add_argument("--compare", type=Path, nargs="+", default=None, metavar="RESULTS2",
+                    help="one or more further results folders: make side-by-side videos of all the series "
+                         "instead (e.g. 1st, 2nd and 5th squeeze)")
+    ap.add_argument("--labels", nargs="+", default=None, metavar="LABEL",
+                    help="names of the series with --compare, one per folder (first folder first)")
     args = ap.parse_args()
     if args.flow:
         out = args.out or args.results
@@ -389,7 +395,11 @@ def main() -> None:
     if args.compare:
         out = args.out or args.results
         out.mkdir(parents=True, exist_ok=True)
-        runs = [(*load(args.results), args.labels[0]), (*load(args.compare), args.labels[1])]
+        folders = [args.results, *args.compare]
+        labels = args.labels or [f"series {i + 1}" for i in range(len(folders))]
+        if len(labels) != len(folders):
+            ap.error(f"--labels needs {len(folders)} names, one per results folder")
+        runs = [(*load(f), lab) for f, lab in zip(folders, labels)]
         for kind in ("movement", "anisotropy"):
             print(f"{kind} comparison video...")
             write(compare_frames(kind, runs), out / f"compare_{kind}.mp4", loop=not args.no_loop)
