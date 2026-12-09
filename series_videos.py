@@ -139,6 +139,87 @@ def movement_frames(cells, steps, title):
     return frames
 
 
+def flow_frames(cells, steps, title, per_step=12, arrow_mm=4.0):
+    """Smooth movement video: the foam moves continuously between images (positions interpolated), the
+    colour is the distance moved since image 1, and the arrows ride on the foam showing the direction it
+    is moving at that moment. Returns (forward frames, backward frames); on the way back the arrows
+    point the other way."""
+    K = int(cells.image.max())
+    ids = cells[cells.image == 1].cell.to_numpy()
+    piv = {c: cells.pivot_table(index="cell", columns="image", values=c).reindex(ids) for c in ("x_mm", "y_mm")}
+    X, Y = piv["x_mm"].to_numpy().T, piv["y_mm"].to_numpy().T          # [image, cell]
+    ok = ~np.isnan(X).any(0) & ~np.isnan(Y).any(0)
+    X, Y, ids = X[:, ok], Y[:, ok], ids[ok]
+    x0, y0 = X[0], Y[0]
+    first = cells[cells.image == 1].set_index("cell").reindex(ids)
+    depth = first.depth.to_numpy()
+    # arrow anchors: pieces of foam on a 4 mm grid in image 1; each arrow is the median motion of the
+    # cells within 1.5 mm of it, so single noisy cells don't show
+    from scipy.spatial import cKDTree
+    tree = cKDTree(np.c_[x0, y0])
+    gx = np.arange(x0.min() + 2, x0.max() - 1, 4.0); gy = np.arange(y0.min() + 2, y0.max() - 1, 4.0)
+    anchors = [tree.query_ball_point([a, b], 1.5) for b in gy for a in gx]
+    anchors = [n for n in anchors if len(n) >= 5]
+    AX = np.array([[np.median(X[k, n]) for n in anchors] for k in range(K)])
+    AY = np.array([[np.median(Y[k, n]) for n in anchors] for k in range(K)])
+    step = np.hypot(np.diff(AX, axis=0), np.diff(AY, axis=0))
+    scale = arrow_mm / max(np.percentile(step, 99), 1e-6)          # biggest step arrow = arrow_mm long
+    box = (X.min() - 2, X.max() + 2, Y.min() - 2, Y.max() + 2)
+    vmax = np.nanpercentile(np.hypot(X[-1] - x0, Y[-1] - y0), 99.5)
+    bins = np.linspace(0, 1, 21)
+    comp = -steps.foam_height_pct.to_numpy()
+
+    def frame(k, t, direction):
+        """State between image k and k+1 (t in 0..1); direction +1 forward, -1 back."""
+        xi, yi = (1 - t) * X[k] + t * X[k + 1], (1 - t) * Y[k] + t * Y[k + 1]
+        sub = pd.DataFrame({"x_mm": xi, "y_mm": yi, "dx": xi - x0, "dy": yi - y0})
+        sub["mag"] = np.hypot(sub.dx, sub.dy)
+        m = grid_map(sub, {"mag": ("mag", None)}, box)
+        fig = plt.figure(figsize=(W / DPI, H / DPI), dpi=DPI)
+        ax = fig.add_axes([0.04, 0.08, 0.52, 0.80])
+        im = ax.imshow(m["mag"], cmap="viridis", vmin=0, vmax=vmax, extent=[box[0], box[1], box[3], box[2]],
+                       interpolation="bilinear")
+        ax.set_facecolor("#1a1a1a")
+        ax_, ay_ = (1 - t) * AX[k] + t * AX[k + 1], (1 - t) * AY[k] + t * AY[k + 1]
+        u, v = direction * (AX[k + 1] - AX[k]) * scale, direction * (AY[k + 1] - AY[k]) * scale
+        big = np.hypot(u, v) > 0.08 * arrow_mm
+        ax.quiver(ax_[big], ay_[big], u[big], v[big], color="white", angles="xy", scale_units="xy", scale=1,
+                  width=0.0032, headwidth=4, alpha=0.95)
+        ax.set_aspect("equal"); ax.set_xlabel("mm"); ax.set_ylabel("mm (jig frame)")
+        cb = fig.colorbar(im, ax=ax, fraction=0.035, pad=0.02)
+        cb.set_label("distance moved since image 1 [mm]")
+        word = "being squeezed" if direction > 0 else "going back"
+        ax.set_title(f"Arrows: where the foam is moving right now ({word})", loc="left", fontsize=12)
+        a2 = fig.add_axes([0.67, 0.12, 0.30, 0.72])
+        dyi = yi - y0
+        prof = [np.median(dyi[(depth >= p) & (depth < q)]) for p, q in zip(bins[:-1], bins[1:])]
+        a2.plot(prof, (bins[:-1] + bins[1:]) / 2, "-", color="#1c5cab", lw=3)
+        lim = np.nanpercentile(np.abs(Y[-1] - y0), 99.5) * 1.1
+        a2.set_xlim(-lim, lim); a2.axvline(0, color="k", lw=0.8); a2.set_ylim(1, 0)
+        a2.set_xlabel("vertical movement since image 1 [mm]  (− = up, + = down)")
+        a2.set_ylabel("position in the foam at the start (0 = top)")
+        a2.set_title("Each slice's vertical movement", loc="left", fontsize=11); a2.grid(alpha=0.3)
+        h = (1 - t) * comp[k] + t * comp[k + 1]
+        fig.text(0.04, 0.94, f"{title}   foam height −{h:.0f}%", fontsize=16, weight="bold")
+        return render(fig)
+
+    fwd = [frame(k, j / per_step, +1) for k in range(K - 1) for j in range(per_step)] + [frame(K - 2, 1.0, +1)]
+    back = [frame(k, j / per_step, -1) for k in range(K - 2, -1, -1) for j in range(per_step, -1, -1)]
+    return fwd, back
+
+
+def write_flow(fwd, back, dst: Path, fps=15, hold=1.0) -> None:
+    """Forward, a pause, back, a pause; loops seamlessly."""
+    import imageio_ffmpeg
+    gen = imageio_ffmpeg.write_frames(str(dst), (W, H), fps=fps, codec="libx264", pix_fmt_out="yuv420p",
+                                      quality=7, macro_block_size=8)
+    gen.send(None)
+    n = int(hold * fps)
+    for f in [fwd[0]] * n + fwd + [fwd[-1]] * n + back:
+        gen.send(np.ascontiguousarray(f))
+    gen.close()
+
+
 def anisotropy_frames(cells, steps, title):
     K = int(cells.image.max())
     box = (cells.x_mm.min() - 2, cells.x_mm.max() + 2, cells.y_mm.min() - 2, cells.y_mm.max() + 2)
@@ -300,11 +381,23 @@ def main() -> None:
     ap.add_argument("-o", "--out", type=Path, default=None, help="output folder (default: the results folder)")
     ap.add_argument("--title", default="", help="title shown in the videos")
     ap.add_argument("--no-loop", action="store_true", help="play once forward instead of forward and back")
+    ap.add_argument("--flow", action="store_true",
+                    help="smooth movement video only: foam moving continuously, arrows riding on it in the "
+                         "direction it is moving at that moment (flipping on the way back)")
     ap.add_argument("--compare", type=Path, default=None, metavar="RESULTS2",
                     help="a second results folder: make side-by-side videos of the two series instead")
     ap.add_argument("--labels", nargs=2, default=["series 1", "series 2"], metavar=("L1", "L2"),
                     help="names of the two series with --compare")
     args = ap.parse_args()
+    if args.flow:
+        out = args.out or args.results
+        out.mkdir(parents=True, exist_ok=True)
+        cells, steps = load(args.results)
+        print("smooth movement video...")
+        fwd, back = flow_frames(cells, steps, args.title)
+        write_flow(fwd, back, out / "movement_flow.mp4")
+        print(f"wrote {out / 'movement_flow.mp4'}")
+        return
     if args.compare:
         out = args.out or args.results
         out.mkdir(parents=True, exist_ok=True)
