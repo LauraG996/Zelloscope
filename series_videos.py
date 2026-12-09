@@ -14,8 +14,9 @@ cross-fades between images. Each video is also saved as a smooth GIF.
 
 The maps average the cells within ~2.5 mm, so single badly outlined cells don't show.
 
-Example:
+Examples:
   python series_videos.py segmentation_test/series_results
+  python series_videos.py results_1st --compare results_2nd --labels "1st squeeze" "2nd squeeze"
 """
 from __future__ import annotations
 
@@ -183,6 +184,81 @@ def anisotropy_frames(cells, steps, title):
     return frames
 
 
+def compare_frames(kind: str, runs: list[tuple[pd.DataFrame, pd.DataFrame, str]]):
+    """Two series side by side on the same colour scale, image by image, with a shared chart below.
+    kind: "movement" or "anisotropy"."""
+    K = min(int(c.image.max()) for c, _, _ in runs)
+    boxes = [(c.x_mm.min() - 2, c.x_mm.max() + 2, c.y_mm.min() - 2, c.y_mm.max() + 2) for c, _, _ in runs]
+    span_x = max(b[1] - b[0] for b in boxes); span_y = max(b[3] - b[2] for b in boxes)
+    cols = ["#2a9d55", "#c4302f"]
+    if kind == "movement":
+        vmax = max(np.nanpercentile(np.hypot(c.dx, c.dy), 99.5) for c, _, _ in runs)
+        cmap, norm = "viridis", plt.Normalize(0, vmax)
+    else:
+        q99 = max(np.nanpercentile([c[(c.image == k)].width_mm.mean() / c[(c.image == k)].height_mm.mean()
+                                    for k in range(1, K + 1)], 99) for c, _, _ in runs)
+        cmap, norm = "RdBu_r", TwoSlopeNorm(vmin=0.7, vcenter=1.0, vmax=max(1.6, q99 + 0.2))
+    whole = [np.array([c[c.image == k].width_mm.mean() / c[c.image == k].height_mm.mean() for k in range(1, K + 1)])
+             for c, _, _ in runs]
+    comps = [-s.foam_height_pct.to_numpy()[:K] for _, s, _ in runs]
+    bins = np.linspace(0, 1, 21)
+    frames = []
+    for k in range(1, K + 1):
+        fig = plt.figure(figsize=(W / DPI, H / DPI), dpi=DPI)
+        for j, ((c, s, lab), box) in enumerate(zip(runs, boxes)):
+            sub = c[c.image == k].copy()
+            ax = fig.add_axes([0.03 + j * 0.42, 0.40, 0.40, 0.50])
+            # same mm span in both panels, so sizes compare directly
+            cx, cy = (box[0] + box[1]) / 2, (box[2] + box[3]) / 2
+            vb = (cx - span_x / 2, cx + span_x / 2, cy - span_y / 2, cy + span_y / 2)
+            if kind == "movement":
+                sub["mag"] = np.hypot(sub.dx, sub.dy)
+                m = grid_map(sub, {"v": ("mag", None), "dx": ("dx", None), "dy": ("dy", None)}, vb)
+            else:
+                m = grid_map(sub, {"v": ("width_mm", "height_mm")}, vb)
+            im = ax.imshow(m["v"], cmap=cmap, norm=norm, extent=[vb[0], vb[1], vb[3], vb[2]], interpolation="bilinear")
+            if kind == "movement":
+                step = max(1, int(4 / GRID_MM))
+                gy, gx = np.mgrid[0:m["v"].shape[0]:step, 0:m["v"].shape[1]:step]
+                U, V = m["dx"][::step, ::step], m["dy"][::step, ::step]
+                ok = ~np.isnan(U) & (np.hypot(U, V) > 0.15 * norm.vmax)
+                ax.quiver((vb[0] + gx * GRID_MM)[ok], (vb[2] + gy * GRID_MM)[ok], U[ok], V[ok], color="white",
+                          angles="xy", scale_units="xy", scale=norm.vmax / (0.85 * step * GRID_MM), width=0.003)
+            ax.set_facecolor("#1a1a1a")
+            ax.set_aspect("equal")
+            ax.set_xticks([]); ax.set_yticks([])
+            extra = f"   width/height {whole[j][k - 1]:.2f}" if kind == "anisotropy" else ""
+            ax.set_title(f"{lab}:  foam {-comps[j][k - 1]:+.0f}%{extra}", loc="left", fontsize=14, color=cols[j],
+                         weight="bold")
+        cax = fig.add_axes([0.875, 0.42, 0.012, 0.46])
+        cb = fig.colorbar(im, cax=cax)
+        cb.set_label("distance moved since image 1 [mm]" if kind == "movement"
+                     else "cell width / height\n(red = flattened, white = round, blue = tall)")
+        a2 = fig.add_axes([0.08, 0.07, 0.80, 0.24])
+        for j, (c, s, lab) in enumerate(runs):
+            if kind == "anisotropy":
+                a2.plot(comps[j], whole[j], "-", color=cols[j], lw=1.5, alpha=0.3)
+                a2.plot(comps[j][:k], whole[j][:k], "o-", color=cols[j], lw=2.4, ms=5, label=lab)
+            else:
+                sk = c[c.image == k]
+                prof = [sk.dy[(sk.depth >= p) & (sk.depth < q)].median() for p, q in zip(bins[:-1], bins[1:])]
+                a2.plot((bins[:-1] + bins[1:]) / 2, prof, "o-", color=cols[j], lw=2.4, ms=4,
+                        label=f"{lab} (foam {-comps[j][k - 1]:+.0f}%)")
+        if kind == "anisotropy":
+            a2.set_xlabel("compression of the foam [%]"); a2.set_ylabel("width / height (whole foam)")
+            a2.set_xlim(0, max(x.max() for x in comps) + 2)
+            a2.set_ylim(min(w.min() for w in whole) - 0.03, max(w.max() for w in whole) + 0.03)
+        else:
+            lim = max(np.nanpercentile(np.abs(c.dy), 99.5) for c, _, _ in runs) * 1.1
+            a2.set_ylim(lim, -lim); a2.axhline(0, color="k", lw=0.8)
+            a2.set_xlabel("position in the foam at the start (0 = top plate, 1 = bottom plate)")
+            a2.set_ylabel("vertical movement [mm]\n(up = towards the top)")
+        a2.grid(alpha=0.3); a2.legend(fontsize=10, frameon=False, loc="upper left")
+        fig.text(0.03, 0.955, f"image {k} of {K}", fontsize=16, weight="bold")
+        frames.append(render(fig))
+    return frames
+
+
 def write(frames, dst: Path, hold=1.6, fade=0.6, fps=25, loop=True) -> None:
     """MP4 (+ GIF). With loop, the series plays forward and then back to the start, so the video
     loops seamlessly (compression, then release back to image 1)."""
@@ -224,7 +300,20 @@ def main() -> None:
     ap.add_argument("-o", "--out", type=Path, default=None, help="output folder (default: the results folder)")
     ap.add_argument("--title", default="", help="title shown in the videos")
     ap.add_argument("--no-loop", action="store_true", help="play once forward instead of forward and back")
+    ap.add_argument("--compare", type=Path, default=None, metavar="RESULTS2",
+                    help="a second results folder: make side-by-side videos of the two series instead")
+    ap.add_argument("--labels", nargs=2, default=["series 1", "series 2"], metavar=("L1", "L2"),
+                    help="names of the two series with --compare")
     args = ap.parse_args()
+    if args.compare:
+        out = args.out or args.results
+        out.mkdir(parents=True, exist_ok=True)
+        runs = [(*load(args.results), args.labels[0]), (*load(args.compare), args.labels[1])]
+        for kind in ("movement", "anisotropy"):
+            print(f"{kind} comparison video...")
+            write(compare_frames(kind, runs), out / f"compare_{kind}.mp4", loop=not args.no_loop)
+        print(f"wrote compare_movement.mp4 and compare_anisotropy.mp4 (+ .gif) in {out}")
+        return
     out = args.out or args.results
     out.mkdir(parents=True, exist_ok=True)
     cells, steps = load(args.results)
